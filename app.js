@@ -1,7 +1,7 @@
 /* ================== MIS FINANZAS — app.js ================== */
 'use strict';
 
-const APP_VERSION = 38;
+const APP_VERSION = 39;
 
 // ---------------- Categorías (mismas de tu presupuesto) ----------------
 // lista de respaldo (solo se ve antes de conectar; las reales vienen de TU hoja)
@@ -2062,6 +2062,39 @@ async function renderMovs() {
   });
 }
 
+// ---------------- pregunta mensual de las alcancías 🏦 ----------------
+// La app ya no da por hecho el aporte: al abrir, si hay un mes terminado sin
+// contestar, se lo pregunta. Mientras no conteste, ese mes no suma nada.
+function preguntarAporte() {
+  const p = state && state.aportePendiente;
+  if (!p || !p.meses || !p.meses.length || !p.plan) return;
+  const mes = p.meses[0];
+  const nombre = `${mesCorto(mes)} ${mes.slice(0, 4)}`;
+  // cuántos faltan: para que una puesta al día larga no parezca un error
+  const resto = p.meses.length > 1 ? ` <small>(faltan ${p.meses.length})</small>` : '';
+  const guardar = async (respuesta, monto) => {
+    try {
+      await api({ action: 'aporte_set', mes, respuesta, monto: monto || 0 });
+      await refreshState();
+      renderMini();
+      if (rtabActivo === 'mes') renderResumen();
+      preguntarAporte();            // encadena si quedan más meses sin contestar
+    } catch (e) { toast('Error: ' + e.message); }
+  };
+  actionSheet(
+    `🏦 ${nombre}: ¿abonaste ${fmt(p.plan)} a tus alcancías?${resto}`, [
+      { label: `✅ Sí, los ${fmt(p.plan)} completos`, fn: () => guardar('si') },
+      { label: '❌ No aboné nada ese mes', fn: () => guardar('no') },
+      { label: '✏️ Aboné otra cantidad', fn: () => {
+          const v = prompt(`¿Cuánto abonaste en total a tus alcancías en ${nombre}?`, '');
+          if (v === null) return;
+          const monto = parseInt(String(v).replace(/[^\d]/g, ''), 10);
+          if (!monto || monto <= 0) return toast('Escribe un número, ej: 1500000');
+          guardar('parcial', monto);
+        } },
+    ]);
+}
+
 // ---------------- editar un movimiento ya guardado ✏️ ----------------
 // Grupos de los movimientos entre personas: no dependen de la categoría
 // (que ahí es el nombre de la persona), sino del tipo.
@@ -2744,7 +2777,10 @@ function init() {
   };
 
   window.addEventListener('online', flushQueue);
-  if (cfg.url) refreshState().then(() => { renderMini(); renderChips(); flushQueue(); });
+  if (cfg.url) refreshState().then(() => {
+    renderMini(); renderChips(); flushQueue();
+    setTimeout(preguntarAporte, 1200);   // que alcance a verse la app antes de preguntar
+  });
   else { switchView('config'); setEstado('cfg-estado', 'Pega aquí la URL de tu Apps Script para empezar 💜', true); }
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

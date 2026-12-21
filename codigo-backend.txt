@@ -42,6 +42,7 @@ var REC_HEADERS = ['ID', 'Nombre', 'Día del mes', 'Monto aprox', 'Activo'];
 var META_HEADERS = ['ID', 'Nombre', 'Objetivo', 'Fecha límite', 'Ahorrado'];
 var INV_HEADERS = ['ID', 'Fecha', 'Cuenta', 'Monto', 'Nota', 'Dueño'];
 var VAL_HEADERS = ['Dueño', 'Cuenta', 'Valor', 'Actualizado'];
+var APORTE_HEADERS = ['Mes', 'Respuesta', 'Monto', 'Respondido'];
 var VIAJE_HEADERS = ['ID', 'Nombre', 'Fecha', 'Estado', 'Participantes'];
 var VGASTO_HEADERS = ['ID', 'ViajeID', 'Fecha', 'Descripción', 'Monto', 'Pagó', 'Entre'];
 var CAT_CONDONADAS = 'Deudas condonadas';
@@ -181,6 +182,7 @@ function handle(req) {
       case 'add_batch':    out = addBatch(req.items); break;
       case 'delete':       out = deleteMovimiento(req.id); break;
       case 'mov_update':   out = movUpdate(req); break;
+      case 'aporte_set':   out = aporteSet(req); break;
       case 'chat':         out = chat(req.message, req.history, req.nombre); break;
       case 'scan_factura': out = scanFactura(req.imagen, req.mime); break;
       case 'set_key':      out = setKey(req.key); break;
@@ -325,18 +327,27 @@ function getState(mes) {
   }
 
   var alcancias = {};
-  // el aporte mensual entra a la alcancía el día DIA_ABONO (ej: el 16, día de quincena)
+  // Las cuotas ya NO se suman solas cada mes. Antes la app daba por hecho el
+  // aporte, y en los meses sin sueldo mostraba ahorros que no existían. Ahora
+  // solo entra lo de los meses que ella confirmó haber abonado de verdad.
+  var aportes = aportesGet_();
   var diaAbono = Number(PropertiesService.getScriptProperties().getProperty('DIA_ABONO') || 1);
+  var planTotal = 0;
+  pres.forEach(function (p) { if (p.grupo === 'PROVISIONES') planTotal += p.mensual; });
   var mesActualReal = Utilities.formatDate(new Date(), TZ, 'yyyy-MM');
-  var diaHoy = Number(Utilities.formatDate(new Date(), TZ, 'd'));
   pres.forEach(function (p) {
     if (p.grupo !== 'PROVISIONES') return;
     var desde = /^\d{4}-\d{2}$/.test(p.desde) ? p.desde : '2026-01';
-    var n = (Number(mes.slice(0, 4)) - Number(desde.slice(0, 4))) * 12
-          + (Number(mes.slice(5, 7)) - Number(desde.slice(5, 7))) + 1;
-    if (mes === mesActualReal && diaHoy < diaAbono) n -= 1; // el aporte de este mes aún no ha entrado
-    if (n < 0) n = 0;
-    var ahorrado = p.fondoInicial + p.mensual * n;
+    var acumulado = 0, n = 0;
+    for (var mk in aportes) {
+      if (mk < desde || mk > mes) continue;
+      var ap = aportes[mk];
+      if (ap.respuesta === 'si') { acumulado += p.mensual; n++; }
+      else if (ap.respuesta === 'parcial' && planTotal > 0 && ap.monto > 0) {
+        acumulado += Math.round(p.mensual * ap.monto / planTotal); n++;
+      }
+    }
+    var ahorrado = p.fondoInicial + acumulado;
     var gastado = gastadoTotal[p.categoria] || 0;
     var a = {
       ahorrado: ahorrado, gastado: gastado, disponible: ahorrado - gastado,
@@ -404,6 +415,7 @@ function getState(mes) {
     custodias: custodias,
     alcancias: alcancias,
     diaAbono: diaAbono,
+    aportePendiente: aportesPendientes_(pres),
     metas: metasGet_(),
     aliases: JSON.parse(PropertiesService.getScriptProperties().getProperty('RENAMES') || '{}'),
     sheetUrl: ss.getUrl()
@@ -547,6 +559,83 @@ function addBatch(items) {
 
 // Corregir un movimiento ya guardado sin borrarlo y volverlo a crear.
 // Solo cambia lo que venga en la petición; lo demás se queda como estaba.
+// ---------- aportes a las alcancías: ella confirma, la app no supone ----------
+function aportesSheet_() {
+  var ss = ss_();
+  var sh = ss.getSheetByName('AportesProvisiones');
+  if (!sh) {
+    sh = ss.insertSheet('AportesProvisiones');
+    sh.getRange(1, 1, 1, APORTE_HEADERS.length).setValues([APORTE_HEADERS])
+      .setFontWeight('bold').setBackground('#7c5cbf').setFontColor('white');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function aportesGet_() {
+  var sh = aportesSheet_();
+  var out = {};
+  if (sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, APORTE_HEADERS.length).getValues().forEach(function (r) {
+    var mes = String(r[0]).substring(0, 7);
+    if (/^\d{4}-\d{2}$/.test(mes)) out[mes] = { respuesta: String(r[1] || ''), monto: Number(r[2]) || 0 };
+  });
+  return out;
+}
+
+// Guarda la respuesta de un mes. 'si' = abonó lo planeado, 'no' = no abonó nada,
+// 'parcial' = abonó `monto` y se reparte entre las alcancías a prorrata.
+function aporteSet(req) {
+  var mes = String(req.mes || '').substring(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(mes)) return { ok: false, error: 'Mes inválido' };
+  var resp = String(req.respuesta || 'no');
+  if (['si', 'no', 'parcial'].indexOf(resp) < 0) return { ok: false, error: 'Respuesta inválida' };
+  var monto = Number(req.monto) || 0;
+  if (resp === 'parcial' && monto <= 0) return { ok: false, error: 'Escribe cuánto abonaste' };
+  if (resp === 'no') monto = 0;
+
+  var sh = aportesSheet_();
+  var fila = 0;
+  if (sh.getLastRow() > 1) {
+    var mm = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues();
+    for (var i = 0; i < mm.length; i++) {
+      if (String(mm[i][0]).substring(0, 7) === mes) { fila = i + 2; break; }
+    }
+  }
+  var hoy = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  if (!fila) fila = sh.getLastRow() + 1;
+  sh.getRange(fila, 1, 1, APORTE_HEADERS.length).setValues([[mes, resp, monto, hoy]]);
+  return { ok: true, mes: mes, respuesta: resp };
+}
+
+// Meses ya terminados, desde que arrancaron las provisiones, que ella no ha
+// contestado todavía. La app se los pregunta uno por uno al abrir.
+function aportesPendientes_(pres) {
+  var aportes = aportesGet_();
+  var desde = '', plan = 0;
+  pres.forEach(function (p) {
+    if (p.grupo !== 'PROVISIONES') return;
+    plan += p.mensual;
+    var d = /^\d{4}-\d{2}$/.test(p.desde) ? p.desde : '2026-01';
+    if (!desde || d < desde) desde = d;
+  });
+  if (!desde || plan <= 0) return { meses: [], plan: plan };
+
+  // hasta el mes anterior al actual: del mes en curso todavía no se sabe
+  var hoy = new Date();
+  var tope = new Date(hoy.getFullYear(), hoy.getMonth() - 1, 1);
+  var topeMes = Utilities.formatDate(tope, TZ, 'yyyy-MM');
+  var faltan = [];
+  var y = Number(desde.slice(0, 4)), m = Number(desde.slice(5, 7));
+  while (faltan.length < 24) {
+    var mk = y + '-' + ('0' + m).slice(-2);
+    if (mk > topeMes) break;
+    if (!aportes[mk]) faltan.push(mk);
+    m++; if (m > 12) { m = 1; y++; }
+  }
+  return { meses: faltan, plan: plan };
+}
+
 function movUpdate(req) {
   var sh = ss_().getSheetByName('Movimientos');
   if (sh.getLastRow() < 2) return { ok: false, error: 'No hay movimientos' };
