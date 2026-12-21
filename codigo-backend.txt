@@ -180,6 +180,7 @@ function handle(req) {
       case 'add':          out = addMovimiento(req); break;
       case 'add_batch':    out = addBatch(req.items); break;
       case 'delete':       out = deleteMovimiento(req.id); break;
+      case 'mov_update':   out = movUpdate(req); break;
       case 'chat':         out = chat(req.message, req.history, req.nombre); break;
       case 'scan_factura': out = scanFactura(req.imagen, req.mime); break;
       case 'set_key':      out = setKey(req.key); break;
@@ -478,10 +479,24 @@ function fmtDate(d) {
 }
 
 // --------- agregar movimiento ---------
+// Los IDs que ya existen en la hoja. Sirve para que un reintento no vuelva a
+// escribir lo mismo: la app manda el MISMO cid cuando repite un envío fallido.
+function idsExistentes_(sh) {
+  var set = {};
+  if (sh.getLastRow() < 2) return set;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues()
+    .forEach(function (r) { set[String(r[0])] = true; });
+  return set;
+}
+
 function addMovimiento(req) {
   var ss = ss_();
   var sh = ss.getSheetByName('Movimientos');
-  var id = 'm' + new Date().getTime() + Math.floor(Math.random() * 1000);
+  // Si la app ya puso un identificador propio, se respeta. Asi, cuando el
+  // celular pierde la señal justo despues de guardar y reintenta, el reintento
+  // trae el mismo id y aqui se reconoce en vez de crear un duplicado.
+  var id = String(req.cid || ('m' + new Date().getTime() + Math.floor(Math.random() * 1000)));
+  if (req.cid && idsExistentes_(sh)[id]) return { ok: true, id: id, duplicado: true, alerta: null };
   var fecha = req.fecha || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
   var mes = fecha.substring(0, 7);
   sh.appendRow([id, fecha, mes, req.tipo || 'Gasto', req.grupo || '', req.categoria || 'Otros',
@@ -513,23 +528,49 @@ function addMovimiento(req) {
 function addBatch(items) {
   var ss = ss_();
   var sh = ss.getSheetByName('Movimientos');
-  var existing = {};
-  if (sh.getLastRow() > 1) {
-    sh.getRange(2, 2, sh.getLastRow() - 1, 6).getValues().forEach(function (r) {
-      existing[fmtDate(r[0]) + '|' + r[5] + '|' + r[6]] = true; // fecha|monto|desc aprox
-    });
-  }
+  // Se repite solo lo que trae el MISMO identificador que ya está en la hoja
+  // (un reintento). Dos compras iguales el mismo día son distintas y entran las dos.
+  var existing = idsExistentes_(sh);
   var added = 0;
   var rows = [];
   (items || []).forEach(function (it) {
-    var key = it.fecha + '|' + it.monto + '|' + it.descripcion;
-    if (existing[key]) return;
-    rows.push(['m' + new Date().getTime() + '_' + added, it.fecha, it.fecha.substring(0, 7),
+    var id = String(it.cid || ('m' + new Date().getTime() + '_' + added));
+    if (it.cid && existing[id]) return;
+    existing[id] = true;
+    rows.push([id, it.fecha, it.fecha.substring(0, 7),
                it.tipo, it.grupo, it.categoria, Number(it.monto), it.descripcion]);
     added++;
   });
   if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, MOV_HEADERS.length).setValues(rows);
   return { ok: true, agregados: added, omitidos: (items || []).length - added };
+}
+
+// Corregir un movimiento ya guardado sin borrarlo y volverlo a crear.
+// Solo cambia lo que venga en la petición; lo demás se queda como estaba.
+function movUpdate(req) {
+  var sh = ss_().getSheetByName('Movimientos');
+  if (sh.getLastRow() < 2) return { ok: false, error: 'No hay movimientos' };
+  var ids = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues();
+  for (var i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) !== String(req.id)) continue;
+    var fila = i + 2;
+    var act = sh.getRange(fila, 1, 1, MOV_HEADERS.length).getValues()[0];
+    var fecha = req.fecha || fmtDate(act[1]);
+    var monto = (req.monto === undefined || req.monto === null || req.monto === '')
+      ? Number(act[6]) : Number(req.monto);
+    sh.getRange(fila, 1, 1, MOV_HEADERS.length).setValues([[
+      act[0],
+      fecha,
+      fecha.substring(0, 7),
+      req.tipo || act[3],
+      req.grupo || act[4],
+      req.categoria || act[5],
+      monto,
+      req.descripcion === undefined ? act[7] : String(req.descripcion)
+    ]]);
+    return { ok: true, id: act[0] };
+  }
+  return { ok: false, error: 'No encontré ese movimiento' };
 }
 
 function deleteMovimiento(id) {
@@ -1298,7 +1339,7 @@ function movsFiltro(req) {
   var meses = {}, cats = {};
   var lista = [], totG = 0, totI = 0, totPersonas = 0;
 
-  rows.forEach(function (r) {
+  rows.forEach(function (r, idx) {
     var fecha = fmtDate(r[1]);
     var mes = fecha.substring(0, 7);
     var tipo = r[3], grupo = r[4], cat = r[5], monto = Number(r[6]) || 0, desc = String(r[7] || '');
@@ -1317,14 +1358,18 @@ function movsFiltro(req) {
     else if (tipo === 'Ingreso') totI += monto;
     else totPersonas += monto;
     lista.push({ id: r[0], fecha: fecha, mes: mes, tipo: tipo, grupo: grupo,
-                 categoria: cat, monto: monto, descripcion: desc });
+                 categoria: cat, monto: monto, descripcion: desc, orden: idx });
   });
 
-  lista.sort(function (a, b) { return a.fecha < b.fecha ? 1 : (a.fecha > b.fecha ? -1 : 0); });
+  // día más reciente arriba y, dentro del mismo día, lo último que registró ella de primero
+  lista.sort(function (a, b) {
+    if (a.fecha !== b.fecha) return a.fecha < b.fecha ? 1 : -1;
+    return b.orden - a.orden;
+  });
   return {
     ok: true, total: lista.length,
-    movimientos: lista.slice(0, 500),
-    truncado: lista.length > 500,
+    movimientos: lista.slice(0, 1500),
+    truncado: lista.length > 1500,
     totalGastos: totG, totalIngresos: totI, totalPersonas: totPersonas,
     meses: Object.keys(meses).sort().reverse(),
     categorias: Object.keys(cats).sort()

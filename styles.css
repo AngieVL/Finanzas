@@ -260,6 +260,24 @@ button.secondary {
 
 /* cifras tocables (llevan al explorador) */
 .tap { cursor: pointer; }
+.mov.tap:active { background: var(--violet-light); }
+
+/* ---------- editor de un movimiento ✏️ ---------- */
+.edit-campos { overflow-y: auto; margin-bottom: 10px; }
+.edit-campos label {
+  display: block; font-size: 11.5px; font-weight: 700; color: var(--muted);
+  margin: 10px 2px 5px; text-transform: uppercase; letter-spacing: .4px;
+}
+.edit-campos input, .edit-campos select {
+  width: 100%; box-sizing: border-box; margin: 0;
+  background: var(--bg); border: 1px solid var(--linea); color: var(--text);
+  border-radius: 13px; padding: 12px 13px; font-size: 15px; font-weight: 600;
+  font-family: inherit; appearance: none;
+}
+.edit-campos select { cursor: pointer; }
+.edit-campos input:focus, .edit-campos select:focus {
+  outline: none; border-color: var(--violet);
+}
 .tabla-anual td.tap { text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
 .tabla-anual tr.tap-cat:active td { background: var(--card-2); }
 .hero-pie.tap:active { background: rgba(255,255,255,.3); }

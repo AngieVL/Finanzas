@@ -1,7 +1,7 @@
 /* ================== MIS FINANZAS — app.js ================== */
 'use strict';
 
-const APP_VERSION = 37;
+const APP_VERSION = 38;
 
 // ---------------- Categorías (mismas de tu presupuesto) ----------------
 // lista de respaldo (solo se ve antes de conectar; las reales vienen de TU hoja)
@@ -312,6 +312,11 @@ function grupoDe(cat, tipo) {
 }
 
 // ---------------- API ----------------
+// identificador único por movimiento, generado aquí y no en el servidor
+function nuevoCid() {
+  return 'm' + Date.now() + Math.floor(Math.random() * 1000);
+}
+
 async function api(body) {
   if (!cfg.url) throw new Error('SIN_URL');
   const r = await fetch(cfg.url, {
@@ -470,6 +475,10 @@ async function guardar() {
   const mov = {
     action: 'add', fecha: $('entry-fecha').value || hoyFecha(), tipo,
     categoria, grupo, monto: p.monto, descripcion: p.desc,
+    // Identificador propio: si el envío falla a medias y hay que reintentar,
+    // el reintento lleva este mismo cid y el backend reconoce que ya lo guardó.
+    // Sin esto, un corte de señal justo después de escribir creaba la fila dos veces.
+    cid: nuevoCid(),
   };
 
   // ¿te pagaron MÁS de lo que debían? el excedente no es deuda: hay que darle destino
@@ -508,6 +517,7 @@ function resolverExcedente(mov, saldo, extra, tipo) {
   const persona = mov.categoria;
   const base = { fecha: mov.fecha, descripcion: mov.descripcion };
   const guardar2 = async (items, msg) => {
+    items.forEach(it => { if (!it.cid) it.cid = nuevoCid(); });
     try {
       await api({ action: 'add_batch', items });
       toast(msg);
@@ -2017,7 +2027,7 @@ async function renderMovs() {
       const ico = { 'Ingreso': '💰', 'Por cobrar': '🤝', 'Abono': '💵', 'Me prestaron': '💸',
                     'Le pagué': '✅', 'Guardo': '👝', 'Entrego': '📤' }[m.tipo] || emoji(m.categoria);
       html += `
-        <div class="mov">
+        <div class="mov tap" data-id="${m.id}">
           <span class="emoji">${ico}</span>
           <div class="det">
             <div class="desc">${m.descripcion || m.categoria}</div>
@@ -2027,7 +2037,7 @@ async function renderMovs() {
           <button class="del" data-id="${m.id}">✕</button>
         </div>`;
     });
-    if (d.truncado) html += '<p class="hint">Mostrando los 500 más recientes. Afina los filtros para ver el resto.</p>';
+    if (d.truncado) html += '<p class="hint">Mostrando los 1500 más recientes. Afina los filtros para ver el resto.</p>';
     box.innerHTML = html;
   }
 
@@ -2037,11 +2047,110 @@ async function renderMovs() {
     $('movs-buscar').value = '';
     renderMovs();
   };
-  box.querySelectorAll('.mov .del').forEach(b => b.onclick = async () => {
+  box.querySelectorAll('.mov .del').forEach(b => b.onclick = async (ev) => {
+    ev.stopPropagation();   // el ✕ borra; tocar la fila abre el editor
     if (!confirm('¿Eliminar este movimiento?')) return;
     try { await api({ action: 'delete', id: b.dataset.id }); toast('Eliminado'); renderMovs(); refreshState(); }
     catch (e) { toast('Error: ' + e.message); }
   });
+
+  const porId = {};
+  d.movimientos.forEach(m => { porId[m.id] = m; });
+  box.querySelectorAll('.mov.tap').forEach(el => el.onclick = () => {
+    const m = porId[el.dataset.id];
+    if (m) editarMov(m);
+  });
+}
+
+// ---------------- editar un movimiento ya guardado ✏️ ----------------
+// Grupos de los movimientos entre personas: no dependen de la categoría
+// (que ahí es el nombre de la persona), sino del tipo.
+const GRUPO_PERSONA = {
+  'Por cobrar': 'POR COBRAR', 'Abono': 'POR COBRAR',
+  'Me prestaron': 'YO DEBO', 'Le pagué': 'YO DEBO',
+  'Guardo': 'PLATA AJENA', 'Entrego': 'PLATA AJENA'
+};
+const TIPOS_EDIT = ['Gasto', 'Ingreso', 'Por cobrar', 'Abono', 'Me prestaron', 'Le pagué', 'Guardo', 'Entrego'];
+
+function editarMov(m) {
+  const ov = document.createElement('div');
+  ov.className = 'sheet-overlay';
+  const sheet = document.createElement('div');
+  sheet.className = 'sheet grande';
+  sheet.innerHTML = `
+    <h4>✏️ Editar movimiento</h4>
+    <div class="edit-campos">
+      <label>Descripción</label>
+      <input id="ed-desc" type="text" value="${(m.descripcion || '').replace(/"/g, '&quot;')}" placeholder="En qué fue">
+      <label>Monto</label>
+      <input id="ed-monto" type="text" inputmode="numeric" value="${m.monto}">
+      <label>Fecha</label>
+      <input id="ed-fecha" type="date" value="${m.fecha}">
+      <label>Tipo</label>
+      <select id="ed-tipo">
+        ${TIPOS_EDIT.map(t => `<option value="${t}"${t === m.tipo ? ' selected' : ''}>${t}</option>`).join('')}
+      </select>
+      <label id="ed-cat-lbl">Categoría</label>
+      <div id="ed-cat-box"></div>
+    </div>
+    <button id="ed-guardar">💾 Guardar cambios</button>
+    <button id="ed-borrar" class="destructivo">🗑️ Eliminar movimiento</button>
+    <button id="ed-cancelar">Cancelar</button>`;
+  ov.appendChild(sheet);
+  ov.onclick = e => { if (e.target === ov) ov.remove(); };
+  document.body.appendChild(ov);
+
+  // La categoría cambia de naturaleza según el tipo: en gastos e ingresos es una
+  // de sus categorías; entre personas es el nombre de la persona, escrito a mano.
+  const pintarCat = () => {
+    const tipo = sheet.querySelector('#ed-tipo').value;
+    const esPersona = !!GRUPO_PERSONA[tipo];
+    sheet.querySelector('#ed-cat-lbl').textContent = esPersona ? 'Persona' : 'Categoría';
+    const actual = sheet.querySelector('#ed-cat') ? sheet.querySelector('#ed-cat').value : m.categoria;
+    if (esPersona) {
+      sheet.querySelector('#ed-cat-box').innerHTML =
+        `<input id="ed-cat" type="text" value="${String(actual).replace(/"/g, '&quot;')}" placeholder="Nombre">`;
+    } else {
+      const cats = getCats(tipo === 'Ingreso' ? 'Ingreso' : 'Gasto');
+      const hay = cats.some(c => c.c === actual);
+      sheet.querySelector('#ed-cat-box').innerHTML = `<select id="ed-cat">
+        ${cats.map(c => `<option value="${c.c}"${c.c === actual ? ' selected' : ''}>${c.e || emoji(c.c)} ${c.c}</option>`).join('')}
+        ${hay ? '' : `<option value="${actual}" selected>${actual}</option>`}
+      </select>`;
+    }
+  };
+  pintarCat();
+  sheet.querySelector('#ed-tipo').onchange = pintarCat;
+  sheet.querySelector('#ed-cancelar').onclick = () => ov.remove();
+
+  sheet.querySelector('#ed-borrar').onclick = async () => {
+    if (!confirm('¿Eliminar este movimiento?')) return;
+    try {
+      await api({ action: 'delete', id: m.id });
+      ov.remove(); toast('Eliminado'); renderMovs(); refreshState().then(renderMini);
+    } catch (e) { toast('Error: ' + e.message); }
+  };
+
+  sheet.querySelector('#ed-guardar').onclick = async () => {
+    const monto = parseInt(String(sheet.querySelector('#ed-monto').value).replace(/[^\d]/g, ''), 10);
+    if (!monto || monto <= 0) return toast('Escribe un monto válido, ej: 42000');
+    const tipo = sheet.querySelector('#ed-tipo').value;
+    const categoria = String(sheet.querySelector('#ed-cat').value || '').trim();
+    if (!categoria) return toast(GRUPO_PERSONA[tipo] ? 'Escribe el nombre de la persona' : 'Elige una categoría');
+    const fecha = sheet.querySelector('#ed-fecha').value || m.fecha;
+    const grupo = GRUPO_PERSONA[tipo] || grupoDe(categoria, tipo);
+    const btn = sheet.querySelector('#ed-guardar');
+    btn.disabled = true; btn.textContent = 'Guardando...';
+    try {
+      await api({ action: 'mov_update', id: m.id, fecha, tipo, grupo, categoria, monto,
+                  descripcion: sheet.querySelector('#ed-desc').value.trim() });
+      ov.remove(); toast('✓ Movimiento actualizado');
+      renderMovs(); refreshState().then(renderMini);
+    } catch (e) {
+      btn.disabled = false; btn.textContent = '💾 Guardar cambios';
+      toast('Error: ' + e.message);
+    }
+  };
 }
 
 // abrir el explorador ya filtrado (desde el resumen anual, por ejemplo)
